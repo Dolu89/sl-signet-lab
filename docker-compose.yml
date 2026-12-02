@@ -1,0 +1,136 @@
+# Stratum Local signet lab: a private, permissionless signet (OP_TRUE challenge)
+# where a NerdMiner and simulated CPU miners can actually find blocks.
+#
+#   docker compose up -d --build        # start everything
+#   docker compose logs -f swarm        # watch the simulated miners
+#   docker compose --profile tls up -d  # add the TLS front end on :4332
+#
+# Settings can be overridden in a .env file next to this one (see .env.example).
+
+name: sl-signet-lab
+
+x-rpc: &rpc
+  RPC_USER: ${RPC_USER:-lab}
+  RPC_PASSWORD: ${RPC_PASSWORD:-lab}
+  WALLET_NAME: lab
+
+services:
+  bitcoind:
+    build: ./bitcoin
+    image: sl-signet-lab/bitcoind:32.1
+    init: true
+    restart: unless-stopped
+    environment:
+      <<: *rpc
+      SIGNET_CHALLENGE: "51"
+    volumes:
+      - btc-data:/data
+      - ipc:/ipc
+    healthcheck:
+      test: ["CMD", "bitcoin-cli", "-datadir=/data", "getblockchaininfo"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    stop_grace_period: 1m
+
+  sl-server:
+    build: ./stratum-local
+    image: sl-signet-lab/stratum-local:43aa386
+    restart: unless-stopped
+    depends_on:
+      bitcoind:
+        condition: service_healthy
+    volumes:
+      - ipc:/ipc
+    command:
+      - --ipcsocket=/ipc/node.sock
+      # Message start of the signet with challenge 51 (bitcoind logs "Signet derived magic").
+      - --magic=${SIGNET_MAGIC:-0xBD6FD254}
+      - --listen=tcp://0.0.0.0:3332
+      # Share difficulty floor: 0.0001 = one share every ~9 s at 50 kH/s (NerdMiner).
+      - --min-diff=${SL_MIN_DIFF:-0.0001}
+      - --graffiti=/sl-signet-lab/
+    ports:
+      - "${SL_PORT:-3332}:3332"
+
+  sl-observer:
+    image: sl-signet-lab/stratum-local:43aa386
+    restart: unless-stopped
+    depends_on:
+      - sl-server
+    entrypoint: ["sl-observer"]
+    command:
+      - --upstream=tcp://sl-server:3332
+      - --listen=tcp://0.0.0.0:8080
+      - --magic=${SIGNET_MAGIC:-0xBD6FD254}
+    ports:
+      - "${OBSERVER_PORT:-8080}:8080"
+
+  explorer:
+    build: ./explorer
+    image: sl-signet-lab/explorer:0.1
+    restart: unless-stopped
+    depends_on:
+      bitcoind:
+        condition: service_healthy
+    environment:
+      <<: *rpc
+      RPC_URL: http://bitcoind:38332
+    ports:
+      - "${EXPLORER_PORT:-3002}:3002"
+
+  # N independent CPU miners, each with its own session and its own payout
+  # address (fresh addresses from the "lab" wallet, labelled cpu-01, cpu-02...).
+  swarm:
+    build:
+      context: .
+      dockerfile: sl-swarm/Dockerfile
+    image: sl-signet-lab/sl-swarm:0.1
+    restart: unless-stopped
+    depends_on:
+      - sl-server
+    command:
+      - --url=stratum-local://sl-server:3332
+      - --miners=${SWARM_MINERS:-4}
+      - --hashrate=${SWARM_HASHRATE:-50k}
+      - --rpc=http://${RPC_USER:-lab}:${RPC_PASSWORD:-lab}@bitcoind:38332/wallet/lab
+      - --magic=${SIGNET_MAGIC:-0xBD6FD254}
+      - --graffiti=/sl-swarm/
+      - --stats=60
+
+  # Optional TLS front end (docker compose --profile tls up -d):
+  # stratum-local+tls://<host>:4332 -> sl-server:3332, self-signed certificate.
+  tls-cert:
+    profiles: ["tls"]
+    image: alpine:3.20
+    volumes:
+      - tls-certs:/certs
+    command:
+      - sh
+      - -c
+      - >
+        test -s /certs/sl.pem || (apk add --no-cache openssl >/dev/null &&
+        openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=${TLS_HOSTNAME:-sl-lab.local}"
+        -addext "subjectAltName=DNS:${TLS_HOSTNAME:-sl-lab.local},DNS:localhost,IP:127.0.0.1"
+        -keyout /certs/sl.key -out /certs/sl.crt &&
+        cat /certs/sl.crt /certs/sl.key > /certs/sl.pem && chmod 644 /certs/sl.pem /certs/sl.crt)
+
+  tls:
+    profiles: ["tls"]
+    image: haproxy:2.9-alpine
+    restart: unless-stopped
+    depends_on:
+      tls-cert:
+        condition: service_completed_successfully
+      sl-server:
+        condition: service_started
+    volumes:
+      - ./tls/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - tls-certs:/certs:ro
+    ports:
+      - "${TLS_PORT:-4332}:4332"
+
+volumes:
+  btc-data:
+  ipc:
+  tls-certs:
