@@ -694,7 +694,10 @@ private:
             uint32_t nonce = nonce_++;
             ++done;
             slc::header_hasher_hash(&hasher_, nonce, hash);
-            if (slc::hash_meets_target(hash, target_)) {
+            // Submit shares and block candidates: on very easy test networks the
+            // server may set a share target harder than the network target, and
+            // a hash meeting only the network target is still a block.
+            if (slc::hash_meets_target(hash, target_) || slc::hash_meets_target(hash, work_->network_target)) {
                 if (!submit(nonce, hash)) return false;
             }
             if (nonce_ == 0) {  // nonce space exhausted: roll extranonce2
