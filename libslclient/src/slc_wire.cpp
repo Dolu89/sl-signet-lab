@@ -2,17 +2,22 @@
 // Stratum Local wire codec: hand-rolled Cap'n Proto (single segment,
 // unpacked) for the StratumMessage schema @0xbf812c39e2a4a701.
 //
+// Framing (spec v0.2.0, BIP 1.1): on every transport a message is the bare
+// Cap'n Proto stream, [segmentCount - 1 = 0][seg0_words] (UInt32 LE each)
+// followed by Segment 0, total L = 8 + 8 * seg0_words. There is no outer
+// length prefix any more (v0.1.0 had a 4-byte big-endian one on TCP).
+//
 // Field layout (from `capnp compile -ocapnp proto/stratum.capnp`):
 //   StratumMessage   8 B data, 1 ptr: union tag u16 @0, payload ptr[0]
 //   RegisterRequest  8 B, 2 ptrs: nominalHashRate u64 @0; userIdentity ptr0, userAgent ptr1
 //   RegisterResponse 8 B, 4 ptrs: status u16 @0, networkMagic u32 @4;
 //                    serverIdentity ptr0, serverAgent ptr1, sessionExtranonce ptr2, rejectReason ptr3
 //   MiningJob       64 B, 6 ptrs: see decode_mining_job()
-//   SubmitShare     24 B, 3 ptrs: shareId u8 @0, minerVoutCount u16 @2, jobId @4, nonce @8,
-//                    ntime @12, version @16, coinbaseWeightNeed @20;
+//   SubmitShare     24 B, 3 ptrs: shareId u8 @0, targetId u8 @1, minerVoutCount u16 @2, jobId @4,
+//                    nonce @8, ntime @12, version @16, coinbaseWeightNeed @20;
 //                    minerExtranonce ptr0, minerGraffiti ptr1, minerVouts ptr2
 //   ShareResponse    8 B, 1 ptr: shareId u8 @0, blockFound bit 8, status u16 @2, jobId u32 @4; reason ptr0
-//   SetTarget        0 B, 1 ptr: target ptr0
+//   SetTarget        8 B, 1 ptr: targetId u8 @0; target ptr0
 // All schema defaults are zero, so stored values need no XOR.
 
 #include "slc.h"
@@ -44,6 +49,16 @@ inline void wr32(uint8_t* p, uint32_t v) {
 inline void wr16(uint8_t* p, uint16_t v) {
     p[0] = uint8_t(v);
     p[1] = uint8_t(v >> 8);
+}
+
+// Length of the longest prefix of `s` (NULL: empty) of at most `max` bytes
+// that does not split a UTF-8 multi-byte sequence.
+size_t utf8_prefix(const char* s, size_t max) {
+    size_t len = s ? strlen(s) : 0;
+    if (len <= max) return len;
+    size_t n = max;
+    while (n > 0 && (uint8_t(s[n]) & 0xC0) == 0x80) --n;  // s[n] is the first byte left out
+    return n;
 }
 
 // ---- reader ---------------------------------------------------------------
@@ -146,6 +161,10 @@ DecodeResult decode_mining_job(const Segment& seg, const StructRef& s, MiningJob
     if (j->merkle_path.len % 32 != 0 || j->merkle_path.len > 512) return DECODE_BAD_FIELD;
     if (j->tx_count == 0) return DECODE_BAD_FIELD;
     if (j->script_sig_len == 1 || j->script_sig_len > 100) return DECODE_BAD_FIELD;
+    // A tree of txCount leaves has ceil(log2(txCount)) levels, one branch each.
+    uint32_t levels = 0;
+    while ((1u << levels) < j->tx_count) ++levels;
+    if (j->merkle_path.len / 32 != levels) return DECODE_BAD_FIELD;
     return DECODE_OK;
 }
 
@@ -159,6 +178,7 @@ DecodeResult decode_share_response(const Segment& seg, const StructRef& s, Share
 }
 
 DecodeResult decode_set_target(const Segment& seg, const StructRef& s, SetTarget* t) {
+    t->target_id = f8(s, 0);
     if (!read_blob(seg, s, 0, false, &t->target)) return DECODE_BAD_POINTER;
     if (t->target.len != 32) return DECODE_BAD_FIELD;
     return DECODE_OK;
@@ -205,13 +225,13 @@ void set_blob(Builder& b, uint32_t at, const uint8_t* data, uint32_t len, bool t
     wr64(b.seg + 8ull * at, v);
 }
 
-// Lays out: [len BE][seg table][root ptr][StratumMessage][payload struct].
+// Lays out: [stream header][root ptr][StratumMessage][payload struct].
 // Returns the payload struct's first word, its data bytes and pointer base.
 bool begin_message(Builder& b, uint8_t* out, size_t cap, uint16_t tag, uint16_t dw, uint16_t pw,
                    uint8_t** data, uint32_t* ptr_base) {
-    if (cap < 12 + 8 * 3) return false;
-    b.seg = out + 12;
-    b.cap_words = uint32_t((cap - 12) / 8);
+    if (cap < 8 + 8 * 3) return false;
+    b.seg = out + 8;
+    b.cap_words = uint32_t((cap - 8) / 8);
     b.used = 0;
     b.overflow = false;
     uint32_t root = alloc_words(b, 1);
@@ -228,14 +248,9 @@ bool begin_message(Builder& b, uint8_t* out, size_t cap, uint16_t tag, uint16_t 
 
 size_t finish_message(Builder& b, uint8_t* out) {
     if (b.overflow) return 0;
-    uint32_t payload = 8 + 8 * b.used;
-    out[0] = uint8_t(payload >> 24);
-    out[1] = uint8_t(payload >> 16);
-    out[2] = uint8_t(payload >> 8);
-    out[3] = uint8_t(payload);
-    wr32(out + 4, 0);         // segment count - 1
-    wr32(out + 8, b.used);    // segment 0 size in words
-    return 4 + size_t(payload);
+    wr32(out, 0);           // segment count - 1
+    wr32(out + 4, b.used);  // segment 0 size in words
+    return 8 + 8 * size_t(b.used);
 }
 
 }  // namespace
@@ -253,15 +268,15 @@ const char* decode_result_str(DecodeResult r) {
     return "?";
 }
 
-DecodeResult decode_message(const uint8_t* payload, size_t len, Message* out) {
+DecodeResult decode_message(const uint8_t* frame, size_t len, Message* out) {
     memset(out, 0, sizeof(*out));
     out->type = 0xFFFF;
     if (len < 8) return DECODE_TRUNCATED;
-    if (rd32(payload) != 0) return DECODE_BAD_SEGMENTS;  // segment count - 1 must be 0
-    uint32_t words = rd32(payload + 4);
+    if (rd32(frame) != 0) return DECODE_BAD_SEGMENTS;  // segment count - 1 must be 0
+    uint32_t words = rd32(frame + 4);
     if (uint64_t(words) * 8 > len - 8) return DECODE_TRUNCATED;
     Segment seg;
-    seg.base = payload + 8;
+    seg.base = frame + 8;
     seg.words = words;
     if (words == 0) return DECODE_TRUNCATED;
 
@@ -291,10 +306,10 @@ size_t encode_register_request(uint8_t* out, size_t cap, const char* user_identi
     uint32_t ptrs;
     if (!begin_message(b, out, cap, MSG_REGISTER_REQUEST, 1, 2, &data, &ptrs)) return 0;
     wr64(data, nominal_hash_rate);
-    size_t id_len = user_identity ? strlen(user_identity) : 0;
-    size_t ua_len = user_agent ? strlen(user_agent) : 0;
-    if (id_len > 64) id_len = 64;   // BIP bounds: identity 0..64, agent 0..128 bytes
-    if (ua_len > 128) ua_len = 128;
+    // BIP B.1 bounds: identity 0..64 bytes (servers reject longer ones since
+    // v0.2.0), agent 0..128 bytes. Cut on a UTF-8 character boundary.
+    size_t id_len = utf8_prefix(user_identity, 64);
+    size_t ua_len = utf8_prefix(user_agent, 128);
     set_blob(b, ptrs + 0, reinterpret_cast<const uint8_t*>(user_identity), uint32_t(id_len), true);
     set_blob(b, ptrs + 1, reinterpret_cast<const uint8_t*>(user_agent), uint32_t(ua_len), true);
     return finish_message(b, out);
@@ -306,6 +321,7 @@ size_t encode_submit_share(uint8_t* out, size_t cap, const SubmitShareFields& f)
     uint32_t ptrs;
     if (!begin_message(b, out, cap, MSG_SUBMIT_SHARE, 3, 3, &data, &ptrs)) return 0;
     data[0] = f.share_id;
+    data[1] = f.target_id;
     wr16(data + 2, f.miner_vout_count);
     wr32(data + 4, f.job_id);
     wr32(data + 8, f.nonce);
@@ -327,23 +343,25 @@ bool FrameReader::append(const uint8_t* data, size_t n) {
     return true;
 }
 
-int FrameReader::next(const uint8_t** payload, uint32_t* len) const {
-    if (len_ < 4) return 0;
-    uint32_t l = (uint32_t(buf_[0]) << 24) | (uint32_t(buf_[1]) << 16) | (uint32_t(buf_[2]) << 8) | buf_[3];
-    if (l == 0 || l > MAX_FRAME_SIZE || l % 8 != 0 || size_t(l) + 4 > cap_) return -1;
-    if (len_ < size_t(l) + 4) return 0;
-    *payload = buf_ + 4;
-    *len = l;
-    return 1;
+int FrameReader::next(const uint8_t** frame, uint32_t* len) const {
+    if (len_ < 8) return FRAME_NEED_MORE;
+    // Validate the stream header before accepting any of Segment 0.
+    uint32_t words = rd32(buf_ + 4);
+    if (rd32(buf_) != 0 || words == 0 || words > (MAX_FRAME_SIZE - 8) / 8) return FRAME_BAD_HEADER;
+    size_t l = 8 + 8 * size_t(words);
+    if (l > cap_) return FRAME_TOO_BIG;
+    if (len_ < l) return FRAME_NEED_MORE;
+    *frame = buf_;
+    *len = uint32_t(l);
+    return FRAME_READY;
 }
 
 void FrameReader::consume() {
-    if (len_ < 4) return;
-    uint32_t l = (uint32_t(buf_[0]) << 24) | (uint32_t(buf_[1]) << 16) | (uint32_t(buf_[2]) << 8) | buf_[3];
-    size_t frame = size_t(l) + 4;
-    if (frame > len_) return;
-    memmove(buf_, buf_ + frame, len_ - frame);
-    len_ -= frame;
+    if (len_ < 8) return;
+    size_t l = 8 + 8 * size_t(rd32(buf_ + 4));
+    if (l > len_) return;
+    memmove(buf_, buf_ + l, len_ - l);
+    len_ -= l;
 }
 
 }  // namespace slc

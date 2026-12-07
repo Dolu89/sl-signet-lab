@@ -35,7 +35,7 @@ services:
 
   sl-server:
     build: ./stratum-local
-    image: sl-signet-lab/stratum-local:43aa386
+    image: sl-signet-lab/stratum-local:0.2.0
     restart: unless-stopped
     depends_on:
       bitcoind:
@@ -54,7 +54,7 @@ services:
       - "${SL_PORT:-3332}:3332"
 
   sl-observer:
-    image: sl-signet-lab/stratum-local:43aa386
+    image: sl-signet-lab/stratum-local:0.2.0
     restart: unless-stopped
     depends_on:
       - sl-server
@@ -85,7 +85,7 @@ services:
     build:
       context: .
       dockerfile: sl-swarm/Dockerfile
-    image: sl-signet-lab/sl-swarm:0.1
+    image: sl-signet-lab/sl-swarm:0.2
     restart: unless-stopped
     depends_on:
       - sl-server

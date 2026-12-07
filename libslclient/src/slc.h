@@ -2,10 +2,11 @@
 //
 // slc — portable Stratum Local *client* library.
 //
-// Implements the miner side of the Stratum Local protocol
+// Implements the miner side of the Stratum Local protocol, spec v0.2.0
 // (https://github.com/mutatrum/stratum-local, spec/bip-stratum-local.md):
 //   * hand-rolled, bounds-checked Cap'n Proto reader/writer for the six
-//     StratumMessage variants (single segment, unpacked, 4-byte BE framing);
+//     StratumMessage variants (single segment, unpacked, no outer length
+//     prefix: every message starts with its 8-byte stream header);
 //   * coinbase / Merkle root / 80-byte header assembly from a MiningJob;
 //   * share encoding, target and difficulty helpers;
 //   * Bitcoin address -> scriptPubKey (bech32, bech32m, base58check).
@@ -31,7 +32,7 @@
 #define SLC_MAX_MERKLE 16
 #endif
 
-#define SLC_VERSION "0.1.0"
+#define SLC_VERSION "0.2.0"  // tracks the spec version implemented
 
 namespace slc {
 
@@ -83,6 +84,19 @@ enum AddrNet {
 // if the address is invalid or does not fit. `net` may be NULL.
 size_t address_to_script(const char* address, uint8_t* spk, size_t cap, AddrNet* net);
 
+// RegisterResponse.networkMagic: the 4 P2P message-start bytes read as UInt32 LE.
+static const uint32_t MAGIC_MAINNET = 0xD9B4BEF9u;
+static const uint32_t MAGIC_TESTNET3 = 0x0709110Bu;
+static const uint32_t MAGIC_TESTNET4 = 0x283F161Cu;
+static const uint32_t MAGIC_TESTNET5 = 0x45564946u;  // BIP 95
+static const uint32_t MAGIC_SIGNET = 0x40CF030Au;    // default signet (custom signets differ)
+static const uint32_t MAGIC_REGTEST = 0xDAB5BFFAu;
+// Address family used on the chain a networkMagic designates. Any magic other
+// than mainnet and regtest (testnet3/4/5, default or custom signet) maps to
+// ADDR_TESTNET: those chains all use tb1 / m / n / 2 addresses.
+AddrNet network_from_magic(uint32_t magic);
+const char* network_name(uint32_t magic);  // "mainnet", "testnet4", ... or "unknown"
+
 // ---------------------------------------------------------------------------
 // Wire format
 // ---------------------------------------------------------------------------
@@ -98,7 +112,8 @@ enum MessageType {
 enum RegisterStatus { REG_ACCEPTED = 0, REG_UNAUTHORIZED = 1, REG_REJECTED = 2 };
 enum ShareStatus { SHARE_ACCEPTED = 0, SHARE_STALE = 1, SHARE_REJECTED = 2 };
 
-static const uint32_t MAX_FRAME_SIZE = 1u << 20;  // protocol ceiling (1 MiB)
+// Protocol ceiling (1 MiB) on a whole message, L = 8 + 8 * seg0_words bytes.
+static const uint32_t MAX_FRAME_SIZE = 1u << 20;
 
 // View into a received frame.
 struct Blob {
@@ -149,7 +164,8 @@ struct ShareResponse {
 };
 
 struct SetTarget {
-    Blob target;  // 32 bytes LE
+    Blob target;        // 32 bytes LE
+    uint8_t target_id;  // session-scoped id (emitted from 1, wraps 255 -> 1); echo it in SubmitShare
 };
 
 struct Message {
@@ -170,18 +186,20 @@ enum DecodeResult {
     DECODE_UNEXPECTED,     // a server-bound message type (client never receives it)
 };
 
-// Decodes one Cap'n Proto stream (the bytes after the 4-byte length prefix).
-DecodeResult decode_message(const uint8_t* payload, size_t len, Message* out);
+// Decodes one message: an unpacked single-segment Cap'n Proto stream starting
+// with its 8-byte stream header (exactly what FrameReader::next() returns).
+DecodeResult decode_message(const uint8_t* frame, size_t len, Message* out);
 const char* decode_result_str(DecodeResult r);
 
-// Encoders write a complete frame (4-byte big-endian length + payload) and
-// return its size, or 0 if `cap` is too small.
+// Encoders write one complete message (8-byte stream header + Segment 0, no
+// outer length prefix) and return its size, or 0 if `cap` is too small.
 size_t encode_register_request(uint8_t* out, size_t cap,
                                const char* user_identity, const char* user_agent,
                                uint64_t nominal_hash_rate);
 
 struct SubmitShareFields {
     uint8_t share_id;
+    uint8_t target_id;  // SetTarget.targetId the share was checked against (0: default target)
     uint32_t job_id;
     uint32_t nonce;
     uint32_t ntime;
@@ -197,7 +215,16 @@ struct SubmitShareFields {
 };
 size_t encode_submit_share(uint8_t* out, size_t cap, const SubmitShareFields& f);
 
-// Incremental frame splitter over a caller-provided buffer.
+// Splits a byte stream into messages over a caller-provided buffer. A message
+// is its 8-byte stream header (segmentCount - 1, then seg0_words, both UInt32
+// LE) followed by seg0_words * 8 bytes. The header is validated as soon as it
+// is buffered, before any of Segment 0 is accepted (BIP 1.1 fail-closed rule).
+enum FrameStatus {
+    FRAME_NEED_MORE = 0,    // keep reading
+    FRAME_READY = 1,        // frame/len are set: pass them to decode_message()
+    FRAME_BAD_HEADER = -1,  // multi-segment, empty or over MAX_FRAME_SIZE: close the connection
+    FRAME_TOO_BIG = -2,     // well-formed but larger than this buffer (local RX_MAX): close it
+};
 class FrameReader {
 public:
     FrameReader(uint8_t* buffer, size_t capacity) : buf_(buffer), cap_(capacity), len_(0) {}
@@ -207,9 +234,9 @@ public:
     void commit(size_t n) { len_ += n; }
     // Copies bytes in; returns false if they do not fit.
     bool append(const uint8_t* data, size_t n);
-    // 1: a frame is ready (payload/len set), 0: need more bytes,
-    // -1: the next frame is larger than this buffer or the protocol allows.
-    int next(const uint8_t** payload, uint32_t* len) const;
+    // Returns a FrameStatus. Keep the buffer 8-byte aligned so that a
+    // ready frame starts on a word boundary.
+    int next(const uint8_t** frame, uint32_t* len) const;
     // Drops the frame returned by the last successful next().
     void consume();
     void reset() { len_ = 0; }
@@ -236,7 +263,8 @@ enum PrepareResult {
     PREPARE_NEEDS_PAYOUT,        // job leaves sats for the miner but no address is set
     PREPARE_TOO_BIG,             // coinbase larger than SLC_MAX_CB2 / merkle path too deep
     PREPARE_SCRIPTSIG,           // scriptSig cannot fit the 2..100 byte consensus bounds
-    PREPARE_WEIGHT,              // our additions exceed coinbaseWeightBudget
+    PREPARE_WEIGHT,              // our additions exceed coinbaseWeightBudget (BIP 4.3: do not
+                                 // hash the job; dropping graffiti or outputs to fit is not allowed)
 };
 const char* prepare_result_str(PrepareResult r);
 
@@ -276,8 +304,10 @@ PrepareResult prepare_work(const MiningJob& job, const uint8_t* session_extranon
 // Builds the 80-byte header for extranonce2 value `en2` (nonce field = 0).
 void work_header(const Work& w, uint64_t en2, uint8_t header[80]);
 
-// Encodes the SubmitShare frame for a solved (en2, nonce). Returns frame size or 0.
-size_t work_encode_share(const Work& w, uint64_t en2, uint32_t nonce, uint8_t share_id,
+// Encodes the SubmitShare frame for a solved (en2, nonce). `target_id` is the
+// SetTarget.targetId of the target the share was checked against (0 before
+// any SetTarget). Returns frame size or 0.
+size_t work_encode_share(const Work& w, uint64_t en2, uint32_t nonce, uint8_t share_id, uint8_t target_id,
                          uint8_t* out, size_t cap);
 
 // Helpers

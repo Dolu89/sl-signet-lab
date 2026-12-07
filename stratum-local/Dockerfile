@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 # sl-server, sl-observer and sl-miner-sim from mutatrum/stratum-local,
-# pinned to a reviewed commit.
+# pinned to the v0.2.0 release (spec v0.2.0, not wire-compatible with v0.1.0).
 FROM ubuntu:24.04 AS build
 
 ARG SL_REPO=https://github.com/mutatrum/stratum-local.git
-ARG SL_COMMIT=43aa386dcc330324804708aca823786a4dfce061
+ARG SL_COMMIT=8883a42e71b04f579371c1cdaa388491cbe2cf28
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

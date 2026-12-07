@@ -209,15 +209,12 @@ PrepareResult prepare_work(const MiningJob& job, const uint8_t* en1, size_t en1_
         w->graffiti_len = uint8_t(graffiti);
     }
 
-    // Weight budget (BIP 4.3 item 2); drop graffiti before giving up.
+    // Weight budget (BIP 4.3): a job our additions do not fit is not hashed;
+    // dropping graffiti or outputs to make them fit is not allowed.
     size_t vout_delta = compact_size_len(uint64_t(job.template_vout_count) + w->miner_vout_count) -
                         compact_size_len(job.template_vout_count);
-    for (;;) {
-        size_t additions = (size_t(w->en1_len) + w->en2_len + w->graffiti_len + w->miner_vouts_len + vout_delta) * 4;
-        if (additions <= job.coinbase_weight_budget) break;
-        if (w->graffiti_len == 0) return PREPARE_WEIGHT;
-        w->graffiti_len = 0;
-    }
+    size_t additions = (size_t(w->en1_len) + w->en2_len + w->graffiti_len + w->miner_vouts_len + vout_delta) * 4;
+    if (additions > job.coinbase_weight_budget) return PREPARE_WEIGHT;
 
     // cb1 = version | vin | prevout | scriptSig length | head | sessionExtranonce
     const size_t script_len = fixed + w->en1_len + w->en2_len + w->graffiti_len;
@@ -287,12 +284,14 @@ void work_header(const Work& w, uint64_t en2, uint8_t header[80]) {
     wr32(header + 76, 0);
 }
 
-size_t work_encode_share(const Work& w, uint64_t en2, uint32_t nonce, uint8_t share_id, uint8_t* out, size_t cap) {
+size_t work_encode_share(const Work& w, uint64_t en2, uint32_t nonce, uint8_t share_id, uint8_t target_id,
+                         uint8_t* out, size_t cap) {
     uint8_t extranonce[16];
     memcpy(extranonce, w.en1, w.en1_len);
     write_en2(extranonce + w.en1_len, en2, w.en2_len);
     SubmitShareFields f;
     f.share_id = share_id;
+    f.target_id = target_id;
     f.job_id = w.job_id;
     f.nonce = nonce;
     f.ntime = w.ntime;

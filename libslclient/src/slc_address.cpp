@@ -172,4 +172,22 @@ size_t address_to_script(const char* address, uint8_t* spk, size_t cap, AddrNet*
     return 25;
 }
 
+AddrNet network_from_magic(uint32_t magic) {
+    if (magic == MAGIC_MAINNET) return ADDR_MAINNET;
+    if (magic == MAGIC_REGTEST) return ADDR_REGTEST;
+    return ADDR_TESTNET;
+}
+
+const char* network_name(uint32_t magic) {
+    switch (magic) {
+        case MAGIC_MAINNET: return "mainnet";
+        case MAGIC_TESTNET3: return "testnet3";
+        case MAGIC_TESTNET4: return "testnet4";
+        case MAGIC_TESTNET5: return "testnet5";
+        case MAGIC_SIGNET: return "signet";
+        case MAGIC_REGTEST: return "regtest";
+    }
+    return "unknown";
+}
+
 }  // namespace slc

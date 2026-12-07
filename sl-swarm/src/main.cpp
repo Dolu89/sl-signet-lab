@@ -6,7 +6,8 @@
 // worker name, receives its own sessionExtranonce, claims the unallocated
 // block reward to its own payout address, and submits shares at a capped
 // hashrate (NerdMiner-like by default). The protocol code is libslclient,
-// the same library the NerdMiner firmware fork uses.
+// the same library the NerdMiner firmware fork uses. Section numbers refer to
+// the Stratum Local specification v0.2.0.
 
 #include "slc.h"
 
@@ -125,7 +126,8 @@ void usage() {
         "                      e.g. http://user:pass@bitcoind:38332/wallet/lab\n"
         "  --name PREFIX       worker name prefix (default cpu -> cpu-01, cpu-02, ...)\n"
         "  --graffiti TEXT     coinbase tag added by each miner (open templates only)\n"
-        "  --magic HEX         expected network magic, e.g. 0xBD6FD254 (exit on mismatch)\n"
+        "  --magic HEX         expected network magic, e.g. 0xBD6FD254 (exit on mismatch);\n"
+        "                      without it, mainnet addresses only mine mainnet, test ones test networks\n"
         "  --require-payout    refuse jobs that leave nothing for our address\n"
         "  --stats SECONDS     stats interval (default 15)\n"
         "  --duration SECONDS  exit after this long (default: run until Ctrl-C)\n"
@@ -245,6 +247,13 @@ int tcp_connect(const std::string& host, int port, int timeout_ms) {
             int one = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+            // Section 1.1 recommendation: probe after 60 s idle, 3 probes 10 s apart.
+            int idle = 60, intvl = 10, cnt = 3;
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
             break;
         }
         close(fd);
@@ -480,7 +489,16 @@ struct Stats {
     std::atomic<uint32_t> accepted{0}, stale{0}, rejected{0}, blocks{0};
     std::atomic<double> share_diff{0.0};
     std::atomic<bool> online{false};
+    std::atomic<bool> denied{false};  // registration unauthorized: miner stopped
 };
+
+// Server-provided text for the log: at most 128 bytes, control characters masked.
+std::string server_text(const slc::Blob& b) {
+    std::string s(reinterpret_cast<const char*>(b.data), std::min<size_t>(b.len, 128));
+    for (char& c : s)
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
+    return s;
+}
 
 struct PendingShare {
     bool used = false;
@@ -495,9 +513,8 @@ public:
         snprintf(name, sizeof(name), "%s-%02d", opt.name.c_str(), index + 1);
         name_ = name;
         std::memset(&cfg_, 0, sizeof(cfg_));
-        slc::AddrNet net;
-        cfg_.payout_script_len =
-            uint8_t(slc::address_to_script(address_.c_str(), cfg_.payout_script, sizeof(cfg_.payout_script), &net));
+        cfg_.payout_script_len = uint8_t(
+            slc::address_to_script(address_.c_str(), cfg_.payout_script, sizeof(cfg_.payout_script), &addr_net_));
         size_t g = std::min<size_t>(opt.graffiti.size(), sizeof(cfg_.graffiti));
         std::memcpy(cfg_.graffiti, opt.graffiti.data(), g);
         cfg_.graffiti_len = uint8_t(g);
@@ -516,6 +533,11 @@ public:
             if (session()) backoff = 1;
             stats_.online = false;
             if (g_stop) break;
+            if (stats_.denied) {
+                // Section 2.1: never retry with the same credentials after "unauthorized".
+                logf("[%s] not authorized by the server: this miner stops", name_.c_str());
+                return;
+            }
             for (int i = 0; i < backoff * 10 && !g_stop; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
             backoff = std::min(backoff * 2, 30);
         }
@@ -534,7 +556,12 @@ private:
         have_job_ = false;
         registered_ = false;
         bool got_job = false;
-        slc::target_from_nbits(0x1d00ffff, target_);  // difficulty 1 until SetTarget
+        slc::target_from_nbits(0x1d00ffff, target_);  // difficulty 1, targetId 0 until SetTarget
+        target_id_ = 0;
+        have_target_ = false;
+        for (PendingShare& p : pending_) p.used = false;  // shareIds are per session
+        in_flight_ = 0;
+        window_full_logged_ = false;
 
         uint8_t tx[256];
         std::string agent = std::string("sl-swarm/") + SLC_VERSION + " (cpu; libslclient)";
@@ -545,7 +572,7 @@ private:
         auto last_rx = Clock::now();
         while (!g_stop) {
             // Drain the socket without blocking (short wait if idle).
-            int wait_ms = have_job_ ? 0 : 200;
+            int wait_ms = ready() ? 0 : 200;
             int pr = conn_.wait_readable(wait_ms);
             if (pr < 0 && errno != EINTR) return close_session(got_job);
             if (pr > 0) {
@@ -556,20 +583,22 @@ private:
                 }
                 reader.commit(size_t(r));
                 last_rx = Clock::now();
-                const uint8_t* payload;
+                const uint8_t* frame;
                 uint32_t len;
-                int nx;
-                while ((nx = reader.next(&payload, &len)) == 1) {
-                    if (!handle_frame(payload, len)) return close_session(got_job);
+                int st;
+                while ((st = reader.next(&frame, &len)) == slc::FRAME_READY) {
+                    if (!handle_frame(frame, len)) return close_session(got_job);
                     reader.consume();
                 }
-                if (nx < 0) {
-                    logf("[%s] frame too large, reconnecting", name_.c_str());
+                if (st != slc::FRAME_NEED_MORE) {  // section 1.1: fail closed
+                    logf("[%s] %s, reconnecting", name_.c_str(),
+                         st == slc::FRAME_TOO_BIG ? "message larger than the receive buffer"
+                                                  : "invalid message header (server older than spec v0.2.0?)");
                     return close_session(got_job);
                 }
                 if (have_job_) got_job = true;
             }
-            if (!have_job_) {
+            if (!ready()) {
                 if (Clock::now() - last_rx > std::chrono::seconds(120)) {
                     logf("[%s] no job for 120 s, reconnecting", name_.c_str());
                     return close_session(got_job);
@@ -581,6 +610,10 @@ private:
         return close_session(got_job);
     }
 
+    // Section 2.1: a session declaring a nominal hashrate (sl-swarm always
+    // does) hashes only once both SetTarget and MiningJob have arrived.
+    bool ready() const { return have_job_ && have_target_; }
+
     bool close_session(bool result) {
         conn_.close();
         reader_ = nullptr;
@@ -588,9 +621,9 @@ private:
         return result;
     }
 
-    bool handle_frame(const uint8_t* payload, uint32_t len) {
+    bool handle_frame(const uint8_t* frame, uint32_t len) {
         slc::Message m;
-        slc::DecodeResult r = slc::decode_message(payload, len, &m);
+        slc::DecodeResult r = slc::decode_message(frame, len, &m);
         if (r == slc::DECODE_UNKNOWN_TYPE) return true;  // future message: ignore
         if (r != slc::DECODE_OK) {
             logf("[%s] bad frame from server (%s), reconnecting", name_.c_str(), slc::decode_result_str(r));
@@ -599,9 +632,14 @@ private:
         switch (m.type) {
             case slc::MSG_REGISTER_RESPONSE: return on_register(m.register_response);
             case slc::MSG_SET_TARGET:
+                // Section 5: applied at once; every later share echoes its targetId.
                 std::memcpy(target_, m.set_target.target.data, 32);
+                target_id_ = m.set_target.target_id;
+                have_target_ = true;
                 stats_.share_diff = slc::difficulty_from_target(target_);
-                if (g_verbose) logf("[%s] share difficulty %.6g", name_.c_str(), stats_.share_diff.load());
+                if (g_verbose)
+                    logf("[%s] share difficulty %.6g (target id %u)", name_.c_str(), stats_.share_diff.load(),
+                         unsigned(target_id_));
                 return true;
             case slc::MSG_MINING_JOB: on_job(m.mining_job); return true;
             case slc::MSG_SHARE_RESPONSE: on_share_response(m.share_response); return true;
@@ -611,13 +649,27 @@ private:
 
     bool on_register(const slc::RegisterResponse& r) {
         if (r.status != slc::REG_ACCEPTED) {
-            std::string why(reinterpret_cast<const char*>(r.reject_reason.data), r.reject_reason.len);
-            logf("[%s] registration refused (%s)", name_.c_str(), why.c_str());
+            std::string why = server_text(r.reject_reason);
+            if (r.status == slc::REG_UNAUTHORIZED) {
+                logf("[%s] registration unauthorized (%s)", name_.c_str(), why.c_str());
+                stats_.denied = true;
+            } else {
+                logf("[%s] registration rejected (%s)", name_.c_str(), why.c_str());
+            }
             return false;
         }
+        // Section 2.1: networkMagic must match the configured chain: --magic if
+        // given, otherwise the payout address (mainnet vs test networks).
         if (opt_.check_magic && r.network_magic != opt_.magic) {
             logf("[%s] network magic 0x%08x != expected 0x%08x, refusing to mine", name_.c_str(), r.network_magic,
                  opt_.magic);
+            g_stop = true;
+            return false;
+        }
+        if (!opt_.check_magic && (r.network_magic == slc::MAGIC_MAINNET) != (addr_net_ == slc::ADDR_MAINNET)) {
+            logf("[%s] %s is a %s address but the server's network is %s (magic 0x%08x), refusing to mine",
+                 name_.c_str(), address_.c_str(), addr_net_ == slc::ADDR_MAINNET ? "mainnet" : "test-network",
+                 slc::network_name(r.network_magic), unsigned(r.network_magic));
             g_stop = true;
             return false;
         }
@@ -627,8 +679,8 @@ private:
         stats_.online = true;
         char en[17];
         slc::hex_encode(en1_, en1_len_, en);
-        std::string server(reinterpret_cast<const char*>(r.server_agent.data), r.server_agent.len);
-        logf("[%s] registered with %s, extranonce %s, payout %s", name_.c_str(), server.c_str(), en,
+        logf("[%s] registered with %s (network %s, magic 0x%08x), extranonce %s, payout %s", name_.c_str(),
+             server_text(r.server_agent).c_str(), slc::network_name(r.network_magic), unsigned(r.network_magic), en,
              address_.c_str());
         return true;
     }
@@ -664,7 +716,14 @@ private:
 
     void on_share_response(const slc::ShareResponse& r) {
         PendingShare& p = pending_[r.share_id];
-        std::string reason(reinterpret_cast<const char*>(r.reason.data), r.reason.len);
+        if (!p.used) {
+            logf("[%s] response for unknown share %u ignored", name_.c_str(), r.share_id);
+            return;
+        }
+        p.used = false;
+        --in_flight_;
+        window_full_logged_ = false;
+        std::string reason = server_text(r.reason);
         if (r.status == slc::SHARE_ACCEPTED) {
             stats_.accepted++;
             if (g_verbose) logf("[%s] share %u accepted (diff %.6g)", name_.c_str(), r.share_id, p.difficulty);
@@ -680,7 +739,6 @@ private:
             logf("[%s] *** BLOCK FOUND at height %u, %.8f BTC to %s ***", name_.c_str(), p.height,
                  double(work_->payout_sats) / 1e8, address_.c_str());
         }
-        p.used = false;
     }
 
     // Hashes one chunk of nonces, honouring the hashrate cap. False on socket error.
@@ -715,35 +773,57 @@ private:
     }
 
     bool submit(uint32_t nonce, const uint8_t hash[32]) {
+        const bool block = slc::hash_meets_target(hash, work_->network_target);
+        // Section 2.3: a shareId is never reused while its response is
+        // outstanding. Regular shares stop at 16 in flight; a block candidate
+        // may take any free id.
+        if (in_flight_ >= (block ? 256u : kMaxInFlight)) {
+            if (!window_full_logged_)
+                logf("[%s] %u shares await a response, dropping shares until one arrives", name_.c_str(),
+                     in_flight_);
+            window_full_logged_ = true;
+            return true;
+        }
+        uint8_t id = next_share_id_;
+        while (pending_[id].used) ++id;
         uint8_t tx[512];
-        uint8_t id = next_share_id_++;
-        size_t n = slc::work_encode_share(*work_, en2_, nonce, id, tx, sizeof(tx));
+        size_t n = slc::work_encode_share(*work_, en2_, nonce, id, target_id_, tx, sizeof(tx));
         if (n == 0) return true;
+        if (!conn_.write_all(tx, n)) return false;
+        next_share_id_ = uint8_t(id + 1);
         PendingShare& p = pending_[id];
         p.used = true;
         p.difficulty = slc::difficulty_from_hash(hash);
         p.height = work_->height;
-        if (slc::hash_meets_target(hash, work_->network_target))
+        ++in_flight_;
+        if (block)
             logf("[%s] candidate block! hash diff %.6g >= network %.6g", name_.c_str(), p.difficulty,
                  slc::difficulty_from_target(work_->network_target));
-        return conn_.write_all(tx, n);
+        return true;
     }
+
+    static constexpr unsigned kMaxInFlight = 16;  // section 2.3 recommendation
 
     const Options& opt_;
     std::string name_;
     std::string address_;
+    slc::AddrNet addr_net_ = slc::ADDR_INVALID;
     slc::MinerConfig cfg_;
     std::unique_ptr<slc::Work> work_;
     std::vector<uint8_t> rx_;
     slc::FrameReader* reader_ = nullptr;
     slc::HeaderHasher hasher_;
     uint8_t target_[32];
+    uint8_t target_id_ = 0;  // SetTarget.targetId of target_ (0: default target)
+    bool have_target_ = false;
     uint8_t en1_[8];
     uint8_t en1_len_ = 0;
     uint64_t en2_ = 0;
     uint32_t nonce_ = 0;
     uint8_t next_share_id_ = 0;
     PendingShare pending_[256];
+    unsigned in_flight_ = 0;
+    bool window_full_logged_ = false;
     bool have_job_ = false;
     bool registered_ = false;
     Conn conn_;
@@ -766,9 +846,10 @@ void print_stats(std::vector<std::unique_ptr<Miner>>& miners, std::vector<uint64
         st += s.stale;
         rej += s.rejected;
         blk += s.blocks;
-        std::printf("%-10s %-7s %12s %12.6g %8u %6u %6u %6u\n", miners[i]->name().c_str(),
-                    s.online ? "online" : "offline", fmt_rate(rate).c_str(), s.share_diff.load(), s.accepted.load(),
-                    s.stale.load(), s.rejected.load(), s.blocks.load());
+        const char* state = s.denied ? "denied" : s.online ? "online" : "offline";
+        std::printf("%-10s %-7s %12s %12.6g %8u %6u %6u %6u\n", miners[i]->name().c_str(), state,
+                    fmt_rate(rate).c_str(), s.share_diff.load(), s.accepted.load(), s.stale.load(), s.rejected.load(),
+                    s.blocks.load());
     }
     std::printf("%-10s %-7s %12s %12s %8u %6u %6u %6u\n\n", "TOTAL", "", fmt_rate(total_rate).c_str(), "", acc, st,
                 rej, blk);
